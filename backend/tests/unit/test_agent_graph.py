@@ -1,5 +1,6 @@
 from pathlib import Path
 from backend.core.agent.graph import buildAgentGraph
+from backend.core.agent.healing import findFuzzyValueHints
 from backend.core.agent.state import AgentState, QueryPlan
 from backend.core.data.ingestion import ingestCsvFiles
 from backend.core.data.joinGraph import inferJoinGraph
@@ -95,3 +96,13 @@ def testMaxRetriesCap(tmp_path: Path) -> None:
 	assert len(llm.calls) == 3
 	assert result["retryCount"] == 3
 	assert result["facts"].succeeded is False
+
+def testFuzzyHintsBeyondRow500(tmp_path: Path) -> None:
+	csvPath = tmp_path / "cities.csv"
+	dbPath = tmp_path / "cities.db"
+	rows = ["name"] + [f"Town{idx}" for idx in range(1000)] + ["Mumbai"]
+	csvPath.write_text("\n".join(rows) + "\n", encoding="utf-8")
+	ingestCsvFiles([csvPath], dbPath)
+	hints = findFuzzyValueHints(dbPath, "SELECT * FROM cities WHERE name = 'Mumbay'")
+	assert len(hints) == 1
+	assert "Mumbai" in hints[0]

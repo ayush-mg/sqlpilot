@@ -24,6 +24,15 @@ def extractEqualityLiterals(sql: str) -> list[tuple[str, str]]:
 				pairs.append((node.right.name, node.left.this))
 	return pairs
 
+def buildTrigrams(value: str) -> list[str]:
+	lowerVal = value.strip().lower()
+	if not lowerVal:
+		return []
+	if len(lowerVal) <= 3:
+		return [lowerVal]
+	grams = [lowerVal[idx:idx + 3] for idx in range(len(lowerVal) - 2)]
+	return list(dict.fromkeys(grams))[:15]
+
 def findFuzzyValueHints(dbPath: Path, sql: str, scoreCutoff: int = 70) -> list[str]:
 	pairs = extractEqualityLiterals(sql)
 	if not pairs:
@@ -41,8 +50,15 @@ def findFuzzyValueHints(dbPath: Path, sql: str, scoreCutoff: int = 70) -> list[s
 				colToTables.setdefault(info[1], []).append(tableName)
 		hints: list[str] = []
 		for colName, literalVal in pairs:
+			trigrams = buildTrigrams(literalVal)
 			for tableName in colToTables.get(colName, []):
-				valRows = conn.execute(f'SELECT DISTINCT "{colName}" FROM "{tableName}" WHERE "{colName}" IS NOT NULL LIMIT 500').fetchall()
+				valRows = []
+				if trigrams:
+					likeClauses = " OR ".join(f'lower("{colName}") LIKE ?' for _ in trigrams)
+					likeParams = [f"%{gram}%" for gram in trigrams]
+					valRows = conn.execute(f'SELECT DISTINCT "{colName}" FROM "{tableName}" WHERE "{colName}" IS NOT NULL AND ({likeClauses}) LIMIT 500', likeParams).fetchall()
+				if not valRows:
+					valRows = conn.execute(f'SELECT DISTINCT "{colName}" FROM "{tableName}" WHERE "{colName}" IS NOT NULL LIMIT 500').fetchall()
 				distinctVals = [str(valRow[0]) for valRow in valRows if valRow[0] is not None]
 				if not distinctVals or literalVal in distinctVals:
 					continue
