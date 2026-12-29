@@ -5,6 +5,11 @@ class QueryPlan(BaseModel):
 	reasoning: str
 	sql: str
 
+class ClarificationCheck(BaseModel):
+	isAmbiguous: bool
+	question: str = ""
+	options: list[str] = Field(default_factory=list)
+
 class ExecutionFacts(BaseModel):
 	succeeded: bool
 	rowCount: int = 0
@@ -24,3 +29,7 @@ class AgentState(TypedDict):
 	maxRetries: int
 	facts: ExecutionFacts | None
 	status: str
+	isAmbiguous: bool
+	clarificationQuestion: str
+	clarificationOptions: list[str]
+	clarificationAnswer: str

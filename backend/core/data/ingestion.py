@@ -51,32 +51,35 @@ def convertCellValue(rawVal: str | None, sqlType: str) -> int | float | str | No
 		return float(cleaned)
 	return cleaned
 
+def deduplicateNames(names: list[str]) -> list[str]:
+	used: set[str] = set()
+	result: list[str] = []
+	for name in names:
+		candidate = name
+		suffix = 2
+		while candidate in used:
+			candidate = f"{name}_{suffix}"
+			suffix += 1
+		used.add(candidate)
+		result.append(candidate)
+	return result
+
 def ingestCsvFiles(csvPaths: list[Path], dbPath: Path) -> list[SchemaDoc]:
 	dbPath.parent.mkdir(parents=True, exist_ok=True)
 	if dbPath.exists():
 		dbPath.unlink()
 	docs: list[SchemaDoc] = []
+	tableNames = deduplicateNames([sanitizeName(csvPath.stem, fallbackPrefix="tbl") for csvPath in csvPaths])
 	conn = sqlite3.connect(dbPath)
 	try:
-		for csvPath in csvPaths:
-			tableName = sanitizeName(csvPath.stem, fallbackPrefix="tbl")
+		for csvPath, tableName in zip(csvPaths, tableNames):
 			with csvPath.open("r", encoding="utf-8-sig", newline="") as handle:
 				reader = csv.reader(handle)
 				header = next(reader, None)
 				if not header:
 					continue
 				rows = list(reader)
-			colNames: list[str] = []
-			usedCols: set[str] = set()
-			for idx, rawCol in enumerate(header):
-				baseName = sanitizeName(rawCol, fallbackPrefix="col")
-				colName = baseName
-				suffix = 2
-				while colName in usedCols:
-					colName = f"{baseName}_{suffix}"
-					suffix += 1
-				usedCols.add(colName)
-				colNames.append(colName)
+			colNames = deduplicateNames([sanitizeName(rawCol, fallbackPrefix="col") for rawCol in header])
 			colTypes: list[str] = []
 			for colIdx in range(len(colNames)):
 				colValues = [row[colIdx] if colIdx < len(row) else "" for row in rows]

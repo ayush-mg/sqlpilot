@@ -22,7 +22,14 @@ def extractEqualityLiterals(sql: str) -> list[tuple[str, str]]:
 				pairs.append((node.left.name, node.right.this))
 			elif isinstance(node.right, exp.Column) and isinstance(node.left, exp.Literal) and node.left.is_string:
 				pairs.append((node.right.name, node.left.this))
+		elif isinstance(node, exp.In) and isinstance(node.this, exp.Column):
+			for item in node.expressions:
+				if isinstance(item, exp.Literal) and item.is_string:
+					pairs.append((node.this.name, item.this))
 	return pairs
+
+def escapeLikePattern(text: str) -> str:
+	return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 def buildTrigrams(value: str) -> list[str]:
 	lowerVal = value.strip().lower()
@@ -54,8 +61,8 @@ def findFuzzyValueHints(dbPath: Path, sql: str, scoreCutoff: int = 70) -> list[s
 			for tableName in colToTables.get(colName, []):
 				valRows = []
 				if trigrams:
-					likeClauses = " OR ".join(f'lower("{colName}") LIKE ?' for _ in trigrams)
-					likeParams = [f"%{gram}%" for gram in trigrams]
+					likeClauses = " OR ".join(f'lower("{colName}") LIKE ? ESCAPE \'\\\'' for _ in trigrams)
+					likeParams = [f"%{escapeLikePattern(gram)}%" for gram in trigrams]
 					valRows = conn.execute(f'SELECT DISTINCT "{colName}" FROM "{tableName}" WHERE "{colName}" IS NOT NULL AND ({likeClauses}) LIMIT 500', likeParams).fetchall()
 				if not valRows:
 					valRows = conn.execute(f'SELECT DISTINCT "{colName}" FROM "{tableName}" WHERE "{colName}" IS NOT NULL LIMIT 500').fetchall()

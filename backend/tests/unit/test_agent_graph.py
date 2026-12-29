@@ -1,7 +1,7 @@
 from pathlib import Path
 from backend.core.agent.graph import buildAgentGraph
 from backend.core.agent.healing import findFuzzyValueHints
-from backend.core.agent.state import AgentState, QueryPlan
+from backend.core.agent.state import AgentState, ClarificationCheck, QueryPlan
 from backend.core.data.ingestion import ingestCsvFiles
 from backend.core.data.joinGraph import inferJoinGraph
 from backend.core.rag.bm25 import Bm25Retriever
@@ -20,6 +20,8 @@ class StubLlm:
 	def __init__(self, plans: list[QueryPlan]) -> None:
 		self.plans = plans
 		self.calls: list[tuple[str, str, str]] = []
+	def checkAmbiguity(self, question: str, schemaContext: str) -> ClarificationCheck:
+		return ClarificationCheck(isAmbiguous=False)
 	def generateSql(self, question: str, schemaContext: str, feedback: str) -> QueryPlan:
 		self.calls.append((question, schemaContext, feedback))
 		idx = min(len(self.calls) - 1, len(self.plans) - 1)
@@ -35,7 +37,7 @@ def buildTestContext(tmpPath: Path, plans: list[QueryPlan], maxRetries: int = 3)
 	retriever.index(docs)
 	llm = StubLlm(plans)
 	graph = buildAgentGraph(dbPath, retriever, joinGraph, llm)
-	initialState: AgentState = {"question": "Count customers in Mumbai", "schemaContext": "", "currentSql": "", "reasoning": "", "seenSqlHashes": [], "retryCount": 0, "maxRetries": maxRetries, "facts": None, "status": "started"}
+	initialState: AgentState = {"question": "Count customers in Mumbai", "schemaContext": "", "currentSql": "", "reasoning": "", "seenSqlHashes": [], "retryCount": 0, "maxRetries": maxRetries, "facts": None, "status": "started", "isAmbiguous": False, "clarificationQuestion": "", "clarificationOptions": [], "clarificationAnswer": ""}
 	return graph, llm, initialState
 
 def testHappyPath(tmp_path: Path) -> None:
@@ -106,3 +108,16 @@ def testFuzzyHintsBeyondRow500(tmp_path: Path) -> None:
 	hints = findFuzzyValueHints(dbPath, "SELECT * FROM cities WHERE name = 'Mumbay'")
 	assert len(hints) == 1
 	assert "Mumbai" in hints[0]
+
+def testInClauseAndLikeEscaping(tmp_path: Path) -> None:
+	csvPath = tmp_path / "cities.csv"
+	dbPath = tmp_path / "in_cities.db"
+	csvPath.write_text("name\nMumbai\nDelhi\nKolkata\n", encoding="utf-8")
+	ingestCsvFiles([csvPath], dbPath)
+	hints = findFuzzyValueHints(dbPath, "SELECT * FROM cities WHERE name IN ('Mumbay', 'Delhy')")
+	joined = " ".join(hints)
+	assert len(hints) == 2
+	assert "Mumbai" in joined
+	assert "Delhi" in joined
+	wildcardHints = findFuzzyValueHints(dbPath, "SELECT * FROM cities WHERE name = '%%%abc'")
+	assert wildcardHints == []

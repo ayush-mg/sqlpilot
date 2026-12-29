@@ -53,3 +53,9 @@ def testQueryPlanCostGuard(tmp_path: Path) -> None:
 	assert okRes.isValid is True
 	blockedRes = validateAndCheckCost(dbPath, "SELECT * FROM t1, t2, t3, t4", maxFullScans=3)
 	assert blockedRes.isValid is False
+
+def testPragmaTableValuedFunctionsBlockedAndSetOpsAllowed() -> None:
+	assert validateSqlAst("SELECT * FROM pragma_database_list").isValid is False
+	assert validateSqlAst("SELECT * FROM pragma_table_info('orders')").isValid is False
+	assert validateSqlAst("SELECT 1 INTERSECT SELECT 1").isValid is True
+	assert validateSqlAst("SELECT 1 EXCEPT SELECT 2").isValid is True

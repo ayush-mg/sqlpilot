@@ -26,19 +26,19 @@ def validateSqlAst(sql: str) -> ValidationResult:
 	if len(statements) != 1:
 		return ValidationResult(isValid=False, reason="Only a single SQL statement is allowed", normalizedSql="")
 	statement = statements[0]
-	if not isinstance(statement, (exp.Select, exp.Union)):
-		return ValidationResult(isValid=False, reason="Only SELECT or UNION queries are allowed", normalizedSql="")
+	if not isinstance(statement, (exp.Select, exp.Union, exp.Intersect, exp.Except)):
+		return ValidationResult(isValid=False, reason="Only SELECT, UNION, INTERSECT, or EXCEPT queries are allowed", normalizedSql="")
 	for node in statement.walk():
 		if isinstance(node, forbiddenNodes):
 			return ValidationResult(isValid=False, reason=f"Forbidden SQL operation: {type(node).__name__}", normalizedSql="")
 		if isinstance(node, exp.Table):
 			tableName = (node.name or "").strip().lower()
-			if tableName in blockedTables or tableName.startswith("sqlite_"):
+			if tableName in blockedTables or tableName.startswith("sqlite_") or tableName.startswith("pragma_"):
 				return ValidationResult(isValid=False, reason=f"Access to system table '{tableName}' is blocked", normalizedSql="")
 		if isinstance(node, (exp.Func, exp.Anonymous)):
 			funcName = (node.name or "").strip().lower()
 			sqlName = node.sql_name().strip().lower() if hasattr(node, "sql_name") else ""
-			if funcName in unsafeFunctions or sqlName in unsafeFunctions:
+			if funcName in unsafeFunctions or sqlName in unsafeFunctions or funcName.startswith("pragma_") or sqlName.startswith("pragma_"):
 				return ValidationResult(isValid=False, reason=f"Unsafe function '{funcName or sqlName}' is blocked", normalizedSql="")
 	normalized = statement.sql(dialect="sqlite")
 	return ValidationResult(isValid=True, reason="ok", normalizedSql=normalized)

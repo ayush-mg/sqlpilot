@@ -74,3 +74,14 @@ def testSandboxTimeoutAbortsSlowQuery(tmp_path: Path) -> None:
 	slowSql = "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 5000000) SELECT sum(x) FROM cnt"
 	with pytest.raises(sqlite3.OperationalError):
 		sandbox.execute(slowSql)
+
+def testDuplicateSanitizedColumnNames(tmp_path: Path) -> None:
+	csvPath = tmp_path / "dups.csv"
+	dbPath = tmp_path / "dups.db"
+	csvPath.write_text("Revenue ($),Revenue (€)\n10,20\n", encoding="utf-8")
+	docs = ingestCsvFiles([csvPath], dbPath)
+	assert [doc.docId for doc in docs] == ["dups.revenue", "dups.revenue_2"]
+	sandbox = ReadOnlySandbox(dbPath)
+	res = sandbox.execute("SELECT revenue, revenue_2 FROM dups")
+	assert res.columns == ["revenue", "revenue_2"]
+	assert res.rows == [(10, 20)]

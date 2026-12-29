@@ -57,6 +57,19 @@ def computeNameScore(childCol: str, parentTable: str, parentCol: str) -> float:
 		return 1.0
 	return 0.0
 
+def loadColumnCounts(conn: sqlite3.Connection, tableName: str, colName: str) -> tuple[int, int]:
+	row = conn.execute(f'SELECT COUNT("{colName}"), COUNT(DISTINCT "{colName}") FROM "{tableName}" WHERE "{colName}" IS NOT NULL').fetchone()
+	if not row:
+		return 0, 0
+	return int(row[0]), int(row[1])
+
+def computeSqlOverlap(conn: sqlite3.Connection, childTable: str, childCol: str, parentTable: str, parentCol: str, maxSampleRows: int = 5000) -> float:
+	sql = f'SELECT COUNT(*), SUM(CASE WHEN EXISTS (SELECT 1 FROM "{parentTable}" p WHERE p."{parentCol}" = c.val) THEN 1 ELSE 0 END) FROM (SELECT DISTINCT "{childCol}" AS val FROM "{childTable}" WHERE "{childCol}" IS NOT NULL LIMIT ?) c'
+	row = conn.execute(sql, (maxSampleRows,)).fetchone()
+	if not row or not row[0]:
+		return 0.0
+	return float(row[1] or 0) / float(row[0])
+
 def inferJoinGraph(dbPath: Path, minOverlap: float = 0.8, minConfidence: float = 0.65) -> JoinGraph:
 	uri = f"{dbPath.resolve().as_uri()}?mode=ro"
 	conn = sqlite3.connect(uri, uri=True)
@@ -64,7 +77,7 @@ def inferJoinGraph(dbPath: Path, minOverlap: float = 0.8, minConfidence: float =
 		tableRows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").fetchall()
 		tables = [row[0] for row in tableRows]
 		colTypes: dict[str, dict[str, str]] = {}
-		colValues: dict[tuple[str, str], set] = {}
+		nonNullCounts: dict[tuple[str, str], int] = {}
 		pkCandidates: list[tuple[str, str]] = []
 		for table in tables:
 			colTypes[table] = {}
@@ -73,17 +86,14 @@ def inferJoinGraph(dbPath: Path, minOverlap: float = 0.8, minConfidence: float =
 				colName = info[1]
 				colType = (info[2] or "").upper()
 				colTypes[table][colName] = colType
-				valRows = conn.execute(f'SELECT "{colName}" FROM "{table}" WHERE "{colName}" IS NOT NULL').fetchall()
-				totalNonNull = len(valRows)
-				distinctVals = {row[0] for row in valRows}
-				colValues[(table, colName)] = distinctVals
-				if totalNonNull > 0 and (len(distinctVals) / totalNonNull) >= 0.99:
+				totalNonNull, distinctCount = loadColumnCounts(conn, table, colName)
+				nonNullCounts[(table, colName)] = totalNonNull
+				if totalNonNull > 0 and (distinctCount / totalNonNull) >= 0.99:
 					pkCandidates.append((table, colName))
 		edges: list[JoinEdge] = []
 		for childTable in tables:
 			for childCol, childType in colTypes[childTable].items():
-				childVals = colValues[(childTable, childCol)]
-				if not childVals:
+				if nonNullCounts[(childTable, childCol)] == 0:
 					continue
 				for parentTable, parentCol in pkCandidates:
 					if childTable == parentTable:
@@ -93,8 +103,7 @@ def inferJoinGraph(dbPath: Path, minOverlap: float = 0.8, minConfidence: float =
 					nameScore = computeNameScore(childCol, parentTable, parentCol)
 					if nameScore <= 0.0:
 						continue
-					parentVals = colValues[(parentTable, parentCol)]
-					overlapScore = len(childVals & parentVals) / len(childVals)
+					overlapScore = computeSqlOverlap(conn, childTable, childCol, parentTable, parentCol)
 					confidence = 0.4 * nameScore + 0.6 * overlapScore
 					if overlapScore >= minOverlap and confidence >= minConfidence:
 						edges.append(JoinEdge(fromTable=childTable, fromCol=childCol, toTable=parentTable, toCol=parentCol, confidence=confidence))
