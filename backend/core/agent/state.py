@@ -1,14 +1,15 @@
-from typing import TypedDict
+from typing import Literal, TypedDict
 from pydantic import BaseModel, Field
 
 class QueryPlan(BaseModel):
 	reasoning: str
 	sql: str
 
-class ClarificationCheck(BaseModel):
-	isAmbiguous: bool
+class TriageResult(BaseModel):
+	intent: Literal["sql", "ambiguous", "out_of_scope"]
 	question: str = ""
 	options: list[str] = Field(default_factory=list)
+	directReply: str = ""
 
 class ExecutionFacts(BaseModel):
 	succeeded: bool
@@ -29,7 +30,8 @@ class AgentState(TypedDict):
 	maxRetries: int
 	facts: ExecutionFacts | None
 	status: str
-	isAmbiguous: bool
+	intent: str
+	directReply: str
 	clarificationQuestion: str
 	clarificationOptions: list[str]
 	clarificationAnswer: str

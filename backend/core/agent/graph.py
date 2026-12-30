@@ -4,14 +4,22 @@ from typing import Any, Protocol
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 from backend.core.agent.healing import findFuzzyValueHints, hashSql
-from backend.core.agent.state import AgentState, ClarificationCheck, ExecutionFacts, QueryPlan
+from backend.core.agent.state import AgentState, ExecutionFacts, QueryPlan, TriageResult
 from backend.core.data.joinGraph import JoinEdge, JoinGraph
 from backend.core.data.sandbox import ReadOnlySandbox
 from backend.core.rag.hybrid import HybridRetriever
 from backend.core.security.firewall import validateAndCheckCost
 
+fastGreetingSet = {"hi", "hello", "hey", "test", "ping", "thanks", "thank you"}
+
+def fastPathOutOfScope(question: str) -> str | None:
+	cleaned = question.strip().lower().rstrip("!.?")
+	if not cleaned or cleaned in fastGreetingSet:
+		return "Hi! Ask me an analytics question about your uploaded dataset."
+	return None
+
 class SqlLlm(Protocol):
-	def checkAmbiguity(self, question: str, schemaContext: str) -> ClarificationCheck:
+	def triageQuestion(self, question: str, schemaContext: str) -> TriageResult:
 		...
 	def generateSql(self, question: str, schemaContext: str, feedback: str) -> QueryPlan:
 		...
@@ -43,6 +51,8 @@ def selectRelevantJoinEdges(joinGraph: JoinGraph, docIds: list[str]) -> list[Joi
 def buildAgentGraph(dbPath: Path, retriever: HybridRetriever, joinGraph: JoinGraph, llm: SqlLlm, sandbox: ReadOnlySandbox | None = None, checkpointer: Any = None):
 	activeSandbox = sandbox if sandbox is not None else ReadOnlySandbox(dbPath)
 	def retrieveSchema(state: AgentState) -> dict:
+		if fastPathOutOfScope(state["question"]) is not None:
+			return {"schemaContext": ""}
 		hits = retriever.search(state["question"], topK=10)
 		schemaLines = [f"- {hit.docId}: {hit.text}" for hit in hits]
 		relevantEdges = selectRelevantJoinEdges(joinGraph, [hit.docId for hit in hits])
@@ -51,19 +61,31 @@ def buildAgentGraph(dbPath: Path, retriever: HybridRetriever, joinGraph: JoinGra
 		if joinLines:
 			contextParts.append("Joins:\n" + "\n".join(joinLines))
 		return {"schemaContext": "\n\n".join(contextParts)}
-	def detectAmbiguity(state: AgentState) -> dict:
+	def triageQuestion(state: AgentState) -> dict:
 		if state.get("clarificationAnswer"):
-			return {"isAmbiguous": False}
-		check = llm.checkAmbiguity(state["question"], state["schemaContext"])
-		return {"isAmbiguous": check.isAmbiguous, "clarificationQuestion": check.question, "clarificationOptions": check.options}
+			return {"intent": "sql"}
+		quickReply = fastPathOutOfScope(state["question"])
+		if quickReply is not None:
+			return {"intent": "out_of_scope", "directReply": quickReply, "status": "out_of_scope"}
+		result = llm.triageQuestion(state["question"], state["schemaContext"])
+		if result.intent == "out_of_scope":
+			reply = result.directReply.strip() or "I only answer analytics questions about your uploaded dataset."
+			return {"intent": "out_of_scope", "directReply": reply, "status": "out_of_scope"}
+		if result.intent == "ambiguous":
+			return {"intent": "ambiguous", "clarificationQuestion": result.question, "clarificationOptions": result.options}
+		return {"intent": "sql", "directReply": ""}
 	def awaitClarification(state: AgentState) -> dict:
 		rawReply = interrupt({"question": state["clarificationQuestion"], "options": state["clarificationOptions"]})
 		cleanedReply = str(rawReply).strip() if rawReply is not None else ""
 		if not cleanedReply:
 			cleanedReply = "Use the most standard business interpretation."
-		return {"clarificationAnswer": cleanedReply, "isAmbiguous": False}
-	def routeAfterAmbiguity(state: AgentState) -> str:
-		return "awaitClarification" if state.get("isAmbiguous") else "generateSql"
+		return {"clarificationAnswer": cleanedReply, "intent": "sql"}
+	def routeAfterTriage(state: AgentState) -> str:
+		if state.get("intent") == "out_of_scope":
+			return END
+		if state.get("intent") == "ambiguous":
+			return "awaitClarification"
+		return "generateSql"
 	def generateSql(state: AgentState) -> dict:
 		feedbackParts: list[str] = []
 		if state.get("clarificationAnswer"):
@@ -105,13 +127,13 @@ def buildAgentGraph(dbPath: Path, retriever: HybridRetriever, joinGraph: JoinGra
 		return "generateSql"
 	builder = StateGraph(AgentState)
 	builder.add_node("retrieveSchema", retrieveSchema)
-	builder.add_node("detectAmbiguity", detectAmbiguity)
+	builder.add_node("triageQuestion", triageQuestion)
 	builder.add_node("awaitClarification", awaitClarification)
 	builder.add_node("generateSql", generateSql)
 	builder.add_node("validateAndExecute", validateAndExecute)
 	builder.add_edge(START, "retrieveSchema")
-	builder.add_edge("retrieveSchema", "detectAmbiguity")
-	builder.add_conditional_edges("detectAmbiguity", routeAfterAmbiguity, {"awaitClarification": "awaitClarification", "generateSql": "generateSql"})
+	builder.add_edge("retrieveSchema", "triageQuestion")
+	builder.add_conditional_edges("triageQuestion", routeAfterTriage, {"awaitClarification": "awaitClarification", "generateSql": "generateSql", END: END})
 	builder.add_edge("awaitClarification", "generateSql")
 	builder.add_edge("generateSql", "validateAndExecute")
 	builder.add_conditional_edges("validateAndExecute", routeAfterExecution, {"generateSql": "generateSql", END: END})
