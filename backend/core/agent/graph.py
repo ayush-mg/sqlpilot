@@ -3,8 +3,10 @@ from pathlib import Path
 from typing import Any, Protocol
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
+from backend.core.agent.grounding import buildDeterministicFallbackAnswer, verifyNumericGrounding
 from backend.core.agent.healing import findFuzzyValueHints, hashSql
 from backend.core.agent.state import AgentState, ExecutionFacts, QueryPlan, TriageResult
+from backend.core.cache.sqlCache import TwoTierSqlCache
 from backend.core.data.joinGraph import JoinEdge, JoinGraph
 from backend.core.data.sandbox import ReadOnlySandbox
 from backend.core.rag.hybrid import HybridRetriever
@@ -22,6 +24,8 @@ class SqlLlm(Protocol):
 	def triageQuestion(self, question: str, schemaContext: str) -> TriageResult:
 		...
 	def generateSql(self, question: str, schemaContext: str, feedback: str) -> QueryPlan:
+		...
+	def synthesizeAnswer(self, question: str, sql: str, facts: ExecutionFacts) -> str:
 		...
 
 def selectRelevantJoinEdges(joinGraph: JoinGraph, docIds: list[str]) -> list[JoinEdge]:
@@ -48,8 +52,17 @@ def selectRelevantJoinEdges(joinGraph: JoinGraph, docIds: list[str]) -> list[Joi
 		selected = [edge for edge in joinGraph.edges if edge.fromTable in tableSet or edge.toTable in tableSet]
 	return selected
 
-def buildAgentGraph(dbPath: Path, retriever: HybridRetriever, joinGraph: JoinGraph, llm: SqlLlm, sandbox: ReadOnlySandbox | None = None, checkpointer: Any = None):
+def buildAgentGraph(dbPath: Path, retriever: HybridRetriever, joinGraph: JoinGraph, llm: SqlLlm, sandbox: ReadOnlySandbox | None = None, checkpointer: Any = None, sqlCache: TwoTierSqlCache | None = None):
 	activeSandbox = sandbox if sandbox is not None else ReadOnlySandbox(dbPath)
+	def cacheLookup(state: AgentState) -> dict:
+		if sqlCache is None or state.get("clarificationAnswer") or fastPathOutOfScope(state["question"]) is not None:
+			return {"cacheHitTier": ""}
+		hit = sqlCache.lookup(state.get("datasetId", ""), state.get("schemaVersion", ""), state["question"])
+		if hit is None:
+			return {"cacheHitTier": ""}
+		return {"cacheHitTier": hit.tier, "currentSql": hit.sql, "reasoning": f"Cache {hit.tier} hit", "intent": "sql"}
+	def routeAfterCache(state: AgentState) -> str:
+		return "validateAndExecute" if state.get("cacheHitTier") else "retrieveSchema"
 	def retrieveSchema(state: AgentState) -> dict:
 		if fastPathOutOfScope(state["question"]) is not None:
 			return {"schemaContext": ""}
@@ -66,11 +79,11 @@ def buildAgentGraph(dbPath: Path, retriever: HybridRetriever, joinGraph: JoinGra
 			return {"intent": "sql"}
 		quickReply = fastPathOutOfScope(state["question"])
 		if quickReply is not None:
-			return {"intent": "out_of_scope", "directReply": quickReply, "status": "out_of_scope"}
+			return {"intent": "out_of_scope", "directReply": quickReply, "finalAnswer": quickReply, "groundingPassed": True, "status": "out_of_scope"}
 		result = llm.triageQuestion(state["question"], state["schemaContext"])
 		if result.intent == "out_of_scope":
 			reply = result.directReply.strip() or "I only answer analytics questions about your uploaded dataset."
-			return {"intent": "out_of_scope", "directReply": reply, "status": "out_of_scope"}
+			return {"intent": "out_of_scope", "directReply": reply, "finalAnswer": reply, "groundingPassed": True, "status": "out_of_scope"}
 		if result.intent == "ambiguous":
 			return {"intent": "ambiguous", "clarificationQuestion": result.question, "clarificationOptions": result.options}
 		return {"intent": "sql", "directReply": ""}
@@ -101,40 +114,68 @@ def buildAgentGraph(dbPath: Path, retriever: HybridRetriever, joinGraph: JoinGra
 		return {"currentSql": plan.sql, "reasoning": plan.reasoning}
 	def validateAndExecute(state: AgentState) -> dict:
 		sql = state.get("currentSql", "")
+		isCached = bool(state.get("cacheHitTier"))
 		sqlHash = hashSql(sql)
 		seen = list(state.get("seenSqlHashes", []))
 		retries = state.get("retryCount", 0)
-		if sqlHash in seen:
+		if not isCached and sqlHash in seen:
 			return {"facts": ExecutionFacts(succeeded=False, errorMessage="Duplicate SQL detected in retry loop"), "status": "cycle_detected"}
-		updatedSeen = seen + [sqlHash]
+		updatedSeen = seen if isCached else seen + [sqlHash]
 		validation = validateAndCheckCost(dbPath, sql)
 		if not validation.isValid:
+			if isCached:
+				return {"cacheHitTier": "", "facts": ExecutionFacts(succeeded=False, errorMessage=validation.reason), "status": "cache_fallback"}
 			return {"seenSqlHashes": updatedSeen, "retryCount": retries + 1, "facts": ExecutionFacts(succeeded=False, errorMessage=validation.reason), "status": "retry"}
 		try:
 			result = activeSandbox.execute(validation.normalizedSql)
 		except sqlite3.Error as exc:
+			if isCached:
+				return {"cacheHitTier": "", "facts": ExecutionFacts(succeeded=False, errorMessage=str(exc)), "status": "cache_fallback"}
 			return {"seenSqlHashes": updatedSeen, "retryCount": retries + 1, "facts": ExecutionFacts(succeeded=False, errorMessage=str(exc)), "status": "retry"}
 		if len(result.rows) == 0:
 			hints = findFuzzyValueHints(dbPath, validation.normalizedSql)
 			if hints:
+				if isCached:
+					return {"cacheHitTier": "", "facts": ExecutionFacts(succeeded=False, columns=result.columns, rows=[], errorMessage="Query returned 0 rows", fuzzyHints=hints), "status": "cache_fallback"}
 				return {"seenSqlHashes": updatedSeen, "retryCount": retries + 1, "facts": ExecutionFacts(succeeded=False, columns=result.columns, rows=[], errorMessage="Query returned 0 rows", fuzzyHints=hints), "status": "retry"}
 		rowsAsLists = [list(row) for row in result.rows]
 		facts = ExecutionFacts(succeeded=True, rowCount=len(rowsAsLists), columns=result.columns, rows=rowsAsLists, truncated=result.truncated)
 		return {"seenSqlHashes": updatedSeen, "facts": facts, "status": "completed"}
 	def routeAfterExecution(state: AgentState) -> str:
-		if state.get("status") in ("completed", "cycle_detected") or state.get("retryCount", 0) >= state.get("maxRetries", 3):
+		status = state.get("status")
+		if status == "cache_fallback":
+			return "retrieveSchema"
+		if status == "completed":
+			return "synthesizeAnswer"
+		if status == "cycle_detected" or state.get("retryCount", 0) >= state.get("maxRetries", 3):
 			return END
 		return "generateSql"
+	def synthesizeAnswerNode(state: AgentState) -> dict:
+		facts = state.get("facts")
+		if facts is None or not facts.succeeded:
+			fallback = buildDeterministicFallbackAnswer(facts) if facts is not None else ""
+			return {"finalAnswer": fallback, "groundingPassed": True}
+		if sqlCache is not None and not state.get("cacheHitTier") and not state.get("clarificationAnswer") and facts.rowCount > 0:
+			sqlCache.store(state.get("datasetId", ""), state.get("schemaVersion", ""), state["question"], state.get("currentSql", ""))
+		answerText = llm.synthesizeAnswer(state["question"], state.get("currentSql", ""), facts)
+		report = verifyNumericGrounding(answerText, facts, question=state["question"])
+		if not report.isGrounded:
+			return {"finalAnswer": buildDeterministicFallbackAnswer(facts), "groundingPassed": False}
+		return {"finalAnswer": answerText, "groundingPassed": True}
 	builder = StateGraph(AgentState)
+	builder.add_node("cacheLookup", cacheLookup)
 	builder.add_node("retrieveSchema", retrieveSchema)
 	builder.add_node("triageQuestion", triageQuestion)
 	builder.add_node("awaitClarification", awaitClarification)
 	builder.add_node("generateSql", generateSql)
 	builder.add_node("validateAndExecute", validateAndExecute)
-	builder.add_edge(START, "retrieveSchema")
+	builder.add_node("synthesizeAnswer", synthesizeAnswerNode)
+	builder.add_edge(START, "cacheLookup")
+	builder.add_conditional_edges("cacheLookup", routeAfterCache, {"validateAndExecute": "validateAndExecute", "retrieveSchema": "retrieveSchema"})
 	builder.add_edge("retrieveSchema", "triageQuestion")
 	builder.add_conditional_edges("triageQuestion", routeAfterTriage, {"awaitClarification": "awaitClarification", "generateSql": "generateSql", END: END})
 	builder.add_edge("awaitClarification", "generateSql")
 	builder.add_edge("generateSql", "validateAndExecute")
-	builder.add_conditional_edges("validateAndExecute", routeAfterExecution, {"generateSql": "generateSql", END: END})
+	builder.add_conditional_edges("validateAndExecute", routeAfterExecution, {"retrieveSchema": "retrieveSchema", "generateSql": "generateSql", "synthesizeAnswer": "synthesizeAnswer", END: END})
+	builder.add_edge("synthesizeAnswer", END)
 	return builder.compile(checkpointer=checkpointer)

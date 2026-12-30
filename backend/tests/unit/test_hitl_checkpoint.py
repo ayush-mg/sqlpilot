@@ -3,7 +3,8 @@ from pathlib import Path
 from langgraph.types import Command
 from backend.core.agent.checkpointer import createMemoryCheckpointer
 from backend.core.agent.graph import buildAgentGraph, selectRelevantJoinEdges
-from backend.core.agent.state import AgentState, QueryPlan, TriageResult
+from backend.core.agent.grounding import buildDeterministicFallbackAnswer
+from backend.core.agent.state import AgentState, ExecutionFacts, QueryPlan, TriageResult
 from backend.core.data.ingestion import ingestCsvFiles
 from backend.core.data.joinGraph import JoinEdge, JoinGraph, inferJoinGraph
 from backend.core.rag.bm25 import Bm25Retriever
@@ -33,6 +34,8 @@ class HitlStubLlm:
 		self.sqlCalls.append((question, schemaContext, feedback))
 		idx = min(len(self.sqlCalls) - 1, len(self.plans) - 1)
 		return self.plans[idx]
+	def synthesizeAnswer(self, question: str, sql: str, facts: ExecutionFacts) -> str:
+		return buildDeterministicFallbackAnswer(facts)
 
 def buildHitlContext(tmpPath: Path, triage: TriageResult, plans: list[QueryPlan], question: str = "Who is the top customer?") -> tuple:
 	csvPath = tmpPath / "customers.csv"
@@ -46,7 +49,7 @@ def buildHitlContext(tmpPath: Path, triage: TriageResult, plans: list[QueryPlan]
 	llm = HitlStubLlm(triage, plans)
 	checkpointer = createMemoryCheckpointer()
 	graph = buildAgentGraph(dbPath, retriever, joinGraph, llm, checkpointer=checkpointer)
-	initialState: AgentState = {"question": question, "schemaContext": "", "currentSql": "", "reasoning": "", "seenSqlHashes": [], "retryCount": 0, "maxRetries": 3, "facts": None, "status": "started", "intent": "", "directReply": "", "clarificationQuestion": "", "clarificationOptions": [], "clarificationAnswer": ""}
+	initialState: AgentState = {"question": question, "schemaContext": "", "currentSql": "", "reasoning": "", "seenSqlHashes": [], "retryCount": 0, "maxRetries": 3, "facts": None, "status": "started", "intent": "", "directReply": "", "clarificationQuestion": "", "clarificationOptions": [], "clarificationAnswer": "", "datasetId": "ds1", "schemaVersion": "v1", "cacheHitTier": "", "finalAnswer": "", "groundingPassed": True}
 	return graph, llm, countingRetriever, initialState
 
 def testSyncHitlPauseResumeAndZeroReplay(tmp_path: Path) -> None:

@@ -1,7 +1,8 @@
 from pathlib import Path
 from backend.core.agent.graph import buildAgentGraph
+from backend.core.agent.grounding import buildDeterministicFallbackAnswer
 from backend.core.agent.healing import findFuzzyValueHints
-from backend.core.agent.state import AgentState, QueryPlan, TriageResult
+from backend.core.agent.state import AgentState, ExecutionFacts, QueryPlan, TriageResult
 from backend.core.data.ingestion import ingestCsvFiles
 from backend.core.data.joinGraph import inferJoinGraph
 from backend.core.rag.bm25 import Bm25Retriever
@@ -26,6 +27,8 @@ class StubLlm:
 		self.calls.append((question, schemaContext, feedback))
 		idx = min(len(self.calls) - 1, len(self.plans) - 1)
 		return self.plans[idx]
+	def synthesizeAnswer(self, question: str, sql: str, facts: ExecutionFacts) -> str:
+		return buildDeterministicFallbackAnswer(facts)
 
 def buildTestContext(tmpPath: Path, plans: list[QueryPlan], maxRetries: int = 3) -> tuple:
 	csvPath = tmpPath / "customers.csv"
@@ -37,7 +40,7 @@ def buildTestContext(tmpPath: Path, plans: list[QueryPlan], maxRetries: int = 3)
 	retriever.index(docs)
 	llm = StubLlm(plans)
 	graph = buildAgentGraph(dbPath, retriever, joinGraph, llm)
-	initialState: AgentState = {"question": "Count customers in Mumbai", "schemaContext": "", "currentSql": "", "reasoning": "", "seenSqlHashes": [], "retryCount": 0, "maxRetries": maxRetries, "facts": None, "status": "started", "intent": "", "directReply": "", "clarificationQuestion": "", "clarificationOptions": [], "clarificationAnswer": ""}
+	initialState: AgentState = {"question": "Count customers in Mumbai", "schemaContext": "", "currentSql": "", "reasoning": "", "seenSqlHashes": [], "retryCount": 0, "maxRetries": maxRetries, "facts": None, "status": "started", "intent": "", "directReply": "", "clarificationQuestion": "", "clarificationOptions": [], "clarificationAnswer": "", "datasetId": "ds1", "schemaVersion": "v1", "cacheHitTier": "", "finalAnswer": "", "groundingPassed": True}
 	return graph, llm, initialState
 
 def testHappyPath(tmp_path: Path) -> None:

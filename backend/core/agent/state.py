@@ -35,3 +35,8 @@ class AgentState(TypedDict):
 	clarificationQuestion: str
 	clarificationOptions: list[str]
 	clarificationAnswer: str
+	datasetId: str
+	schemaVersion: str
+	cacheHitTier: str
+	finalAnswer: str
+	groundingPassed: bool
