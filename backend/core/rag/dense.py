@@ -32,9 +32,9 @@ class DenseRetriever:
     DEFAULT_MODEL_NAME = "BAAI/bge-small-en-v1.5"
     QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
 
-    def __init__(self, model_name: str = DEFAULT_MODEL_NAME) -> None:
+    def __init__(self, model_name: str = DEFAULT_MODEL_NAME, model: object | None = None) -> None:
         self.model_name = model_name
-        self.model = SentenceTransformer(model_name)
+        self.model = model if model is not None else SentenceTransformer(model_name)
         self._docs: list[SchemaDoc] = []
         self._embeddings: np.ndarray = np.empty((0, 0), dtype=np.float32)
 

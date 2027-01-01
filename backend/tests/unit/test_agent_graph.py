@@ -27,7 +27,7 @@ class StubLlm:
 		self.calls.append((question, schemaContext, feedback))
 		idx = min(len(self.calls) - 1, len(self.plans) - 1)
 		return self.plans[idx]
-	def synthesizeAnswer(self, question: str, sql: str, facts: ExecutionFacts) -> str:
+	def synthesizeAnswer(self, question: str, sql: str, facts: ExecutionFacts, repairHint: str = "") -> str:
 		return buildDeterministicFallbackAnswer(facts)
 
 def buildTestContext(tmpPath: Path, plans: list[QueryPlan], maxRetries: int = 3) -> tuple:

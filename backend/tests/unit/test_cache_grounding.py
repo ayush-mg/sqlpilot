@@ -46,17 +46,25 @@ class StubRetriever:
 		return [SearchHit(docId=doc.docId, text=doc.text, score=1.0) for doc in self.docs[:topK]]
 
 class GraphCacheStubLlm:
-	def __init__(self, triage: TriageResult, sql: str, hallucinate: bool = False) -> None:
+	def __init__(self, triage: TriageResult, sql: str, hallucinate: bool = False, answerSequence: list[str] | None = None) -> None:
 		self.triage = triage
 		self.sql = sql
 		self.hallucinate = hallucinate
+		self.answerSequence = answerSequence or []
 		self.sqlCalls: int = 0
+		self.synthesizeCalls: int = 0
+		self.repairHints: list[str] = []
 	def triageQuestion(self, question: str, schemaContext: str) -> TriageResult:
 		return self.triage
 	def generateSql(self, question: str, schemaContext: str, feedback: str) -> QueryPlan:
 		self.sqlCalls += 1
 		return QueryPlan(reasoning="Test query", sql=self.sql)
-	def synthesizeAnswer(self, question: str, sql: str, facts: ExecutionFacts) -> str:
+	def synthesizeAnswer(self, question: str, sql: str, facts: ExecutionFacts, repairHint: str = "") -> str:
+		self.synthesizeCalls += 1
+		self.repairHints.append(repairHint)
+		if self.answerSequence:
+			idx = min(self.synthesizeCalls - 1, len(self.answerSequence) - 1)
+			return self.answerSequence[idx]
 		if self.hallucinate:
 			return "Total count is 9999."
 		return buildDeterministicFallbackAnswer(facts)
@@ -99,7 +107,7 @@ def testNumericGroundingVerifier() -> None:
 	assert badReport.isGrounded is False
 	assert 9999.0 in badReport.ungroundedNumbers
 
-def buildGraphWithCache(tmpPath: Path, triage: TriageResult, sql: str, hallucinate: bool = False, checkpointer=None) -> tuple:
+def buildGraphWithCache(tmpPath: Path, triage: TriageResult, sql: str, hallucinate: bool = False, checkpointer=None, answerSequence: list[str] | None = None) -> tuple:
 	csvPath = tmpPath / "customers.csv"
 	dbPath = tmpPath / "cache_test.db"
 	csvPath.write_text("id,name,city,revenue\n1,Alice,Mumbai,100\n2,Bob,Delhi,200\n", encoding="utf-8")
@@ -108,7 +116,7 @@ def buildGraphWithCache(tmpPath: Path, triage: TriageResult, sql: str, hallucina
 	retriever = HybridRetriever(StubRetriever(), Bm25Retriever())
 	retriever.index(docs)
 	cache = TwoTierSqlCache(l1Store=InMemoryL1Store(), l2Store=InMemoryL2Store(), embedder=StubEmbedder())
-	llm = GraphCacheStubLlm(triage, sql, hallucinate=hallucinate)
+	llm = GraphCacheStubLlm(triage, sql, hallucinate=hallucinate, answerSequence=answerSequence)
 	graph = buildAgentGraph(dbPath, retriever, joinGraph, llm, checkpointer=checkpointer, sqlCache=cache)
 	return graph, llm, cache
 
@@ -127,11 +135,26 @@ def testEndToEndGraphCacheReuse(tmp_path: Path) -> None:
 	assert res2["facts"].succeeded is True
 
 def testHallucinatedAnswerTriggersFallback(tmp_path: Path) -> None:
-	graph, _, _ = buildGraphWithCache(tmp_path, TriageResult(intent="sql"), "SELECT COUNT(*) AS cnt FROM customers WHERE city = 'Mumbai'", hallucinate=True)
+	graph, llm, _ = buildGraphWithCache(tmp_path, TriageResult(intent="sql"), "SELECT COUNT(*) AS cnt FROM customers WHERE city = 'Mumbai'", hallucinate=True)
 	res = graph.invoke(makeInitialState("Count customers in Mumbai"))
+	assert llm.synthesizeCalls == 2
 	assert res["groundingPassed"] is False
 	assert "1" in res["finalAnswer"]
 	assert "9999" not in res["finalAnswer"]
+
+def testGroundingRepairRetrySucceedsOnSecondPass(tmp_path: Path) -> None:
+	answers = [
+		"Revenue difference is 1500, which is 2.5x higher than Alice (100 vs 200).",
+		"Alice has revenue 100 and Bob has revenue 200.",
+	]
+	graph, llm, _ = buildGraphWithCache(tmp_path, TriageResult(intent="sql"), "SELECT name, revenue FROM customers ORDER BY id", answerSequence=answers)
+	res = graph.invoke(makeInitialState("Compare customer revenues"))
+	assert llm.synthesizeCalls == 2
+	assert llm.repairHints[0] == ""
+	assert "1500.0" in llm.repairHints[1]
+	assert "2.5" in llm.repairHints[1]
+	assert res["groundingPassed"] is True
+	assert res["finalAnswer"] == answers[1]
 
 def testClarifiedHitlQueryNotCached(tmp_path: Path) -> None:
 	triage = TriageResult(intent="ambiguous", question="Define top", options=["By revenue"])

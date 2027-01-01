@@ -34,7 +34,7 @@ class HitlStubLlm:
 		self.sqlCalls.append((question, schemaContext, feedback))
 		idx = min(len(self.sqlCalls) - 1, len(self.plans) - 1)
 		return self.plans[idx]
-	def synthesizeAnswer(self, question: str, sql: str, facts: ExecutionFacts) -> str:
+	def synthesizeAnswer(self, question: str, sql: str, facts: ExecutionFacts, repairHint: str = "") -> str:
 		return buildDeterministicFallbackAnswer(facts)
 
 def buildHitlContext(tmpPath: Path, triage: TriageResult, plans: list[QueryPlan], question: str = "Who is the top customer?") -> tuple:

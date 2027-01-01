@@ -25,7 +25,7 @@ class SqlLlm(Protocol):
 		...
 	def generateSql(self, question: str, schemaContext: str, feedback: str) -> QueryPlan:
 		...
-	def synthesizeAnswer(self, question: str, sql: str, facts: ExecutionFacts) -> str:
+	def synthesizeAnswer(self, question: str, sql: str, facts: ExecutionFacts, repairHint: str = "") -> str:
 		...
 
 def selectRelevantJoinEdges(joinGraph: JoinGraph, docIds: list[str]) -> list[JoinEdge]:
@@ -157,11 +157,16 @@ def buildAgentGraph(dbPath: Path, retriever: HybridRetriever, joinGraph: JoinGra
 			return {"finalAnswer": fallback, "groundingPassed": True}
 		if sqlCache is not None and not state.get("cacheHitTier") and not state.get("clarificationAnswer") and facts.rowCount > 0:
 			sqlCache.store(state.get("datasetId", ""), state.get("schemaVersion", ""), state["question"], state.get("currentSql", ""))
-		answerText = llm.synthesizeAnswer(state["question"], state.get("currentSql", ""), facts)
-		report = verifyNumericGrounding(answerText, facts, question=state["question"])
-		if not report.isGrounded:
-			return {"finalAnswer": buildDeterministicFallbackAnswer(facts), "groundingPassed": False}
-		return {"finalAnswer": answerText, "groundingPassed": True}
+		draftAnswer = llm.synthesizeAnswer(state["question"], state.get("currentSql", ""), facts)
+		report = verifyNumericGrounding(draftAnswer, facts, question=state["question"])
+		if report.isGrounded:
+			return {"finalAnswer": draftAnswer, "groundingPassed": True}
+		repairHint = f"Remove ungrounded numbers {report.ungroundedNumbers}. Rewrite using ONLY exact numbers explicitly present in the SQL rows without calculating new sums, differences, ratios, or percentages."
+		repairedAnswer = llm.synthesizeAnswer(state["question"], state.get("currentSql", ""), facts, repairHint=repairHint)
+		repairedReport = verifyNumericGrounding(repairedAnswer, facts, question=state["question"])
+		if repairedReport.isGrounded:
+			return {"finalAnswer": repairedAnswer, "groundingPassed": True}
+		return {"finalAnswer": buildDeterministicFallbackAnswer(facts), "groundingPassed": False}
 	builder = StateGraph(AgentState)
 	builder.add_node("cacheLookup", cacheLookup)
 	builder.add_node("retrieveSchema", retrieveSchema)
